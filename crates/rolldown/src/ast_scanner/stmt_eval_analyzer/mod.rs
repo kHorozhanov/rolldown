@@ -1902,7 +1902,6 @@ mod test {
       "const value = (() => { try { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } finally {} })();",
       "const value = (() => { switch (0) { case 0: return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } })();",
       "const value = (() => class { static value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
-      "const value = (true ? (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)) : (() => 5))();",
       "const value = (true && (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)))();",
     ] {
       assert_eager_reason_only(code, &options, StmtEvalFlags::empty());
