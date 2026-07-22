@@ -25,7 +25,8 @@ bitflags! {
     struct StmtOrderSensitiveReasons: u8 {
         /// Reads from an unresolved global or a member chain rooted at one.
         const GlobalVarAccess = 1;
-        /// A call/new expression was marked pure by an annotation or cross-module analysis.
+        /// A call/new/tagged-template expression was treated as pure by an annotation,
+        /// cross-module analysis, or `manualPureFunctions`.
         const PureAnnotation = 1 << 1;
     }
 }
@@ -475,9 +476,28 @@ impl<'a> StmtEvalAnalyzer<'a> {
   fn analyze_class_definition(&self, has_side_effect: bool, class: &ast::Class) -> StmtEvalFacts {
     let mut facts = StmtEvalFacts::from_tree_shaking_side_effect(has_side_effect);
     if !has_side_effect {
-      facts.order_sensitive_reasons |= DefinitionTimeOrderReasonCollector::collect(self, class);
+      facts.order_sensitive_reasons |=
+        EagerEvaluationOrderReasonCollector::collect_class(self, class);
     }
     facts
+  }
+
+  /// Add order-only facts from every expression that may run while evaluating this top-level
+  /// statement. This deliberately does not reuse the tree-shaking walk: that walk may stop as soon
+  /// as Oxc proves a surrounding call/member/binding operation pure, while strict on-demand order
+  /// analysis still needs reads hidden behind that operation.
+  ///
+  /// The scanner only calls this for strict on-demand builds whose regular facts are not already
+  /// order-sensitive. Keeping the entry point separate leaves the default and wrap-all hot paths,
+  /// cross-module tree-shaking re-analysis, and `tree_shaking_flags` unchanged.
+  pub(crate) fn add_top_level_eager_order_reasons(
+    &self,
+    stmt: &ast::Statement,
+    facts: &mut StmtEvalFacts,
+  ) {
+    debug_assert!(!facts.is_order_sensitive());
+    facts.order_sensitive_reasons |=
+      EagerEvaluationOrderReasonCollector::collect_statement(self, stmt);
   }
 
   fn analyze_decl(&self, decl: &ast::Declaration) -> StmtEvalFacts {
@@ -646,21 +666,39 @@ impl<'a> StmtEvalAnalyzer<'a> {
   }
 }
 
-/// Collects order-sensitive reasons from the parts of a class that run while the class is being
-/// defined. This is intentionally independent from `StmtEvalAnalyzer`'s tree-shaking walk: a
+/// Collects order-sensitive reasons from expressions that run while a top-level statement is
+/// evaluated. This is intentionally independent from `StmtEvalAnalyzer`'s tree-shaking walk: a
 /// tree-shaking flag is enough for that walk to stop, but it must not hide a later global read or
-/// pure annotation from order analysis.
-struct DefinitionTimeOrderReasonCollector<'analyzer, 'ctx> {
+/// pure call from order analysis. Function/method bodies and instance initializers remain deferred;
+/// a directly invoked function literal is entered explicitly below.
+struct EagerEvaluationOrderReasonCollector<'analyzer, 'ctx> {
   analyzer: &'analyzer StmtEvalAnalyzer<'ctx>,
   reasons: StmtOrderSensitiveReasons,
+  extended_top_level_reasons: bool,
 }
 
-impl<'analyzer, 'ctx> DefinitionTimeOrderReasonCollector<'analyzer, 'ctx> {
-  fn collect(
+impl<'analyzer, 'ctx> EagerEvaluationOrderReasonCollector<'analyzer, 'ctx> {
+  fn new(analyzer: &'analyzer StmtEvalAnalyzer<'ctx>, extended_top_level_reasons: bool) -> Self {
+    Self { analyzer, reasons: StmtOrderSensitiveReasons::empty(), extended_top_level_reasons }
+  }
+
+  fn collect_statement(
+    analyzer: &'analyzer StmtEvalAnalyzer<'ctx>,
+    stmt: &ast::Statement,
+  ) -> StmtOrderSensitiveReasons {
+    let mut collector = Self::new(analyzer, true);
+    collector.visit_statement(stmt);
+    collector.reasons
+  }
+
+  fn collect_class(
     analyzer: &'analyzer StmtEvalAnalyzer<'ctx>,
     class: &ast::Class,
   ) -> StmtOrderSensitiveReasons {
-    let mut collector = Self { analyzer, reasons: StmtOrderSensitiveReasons::empty() };
+    // Preserve the original class-definition collector outside strict on-demand builds. The
+    // extended statement-level cases below are scheduling metadata for that mode only and must not
+    // perturb ordinary chunk sorting.
+    let mut collector = Self::new(analyzer, false);
     collector.visit_class(class);
     collector.reasons
   }
@@ -691,6 +729,14 @@ impl<'analyzer, 'ctx> DefinitionTimeOrderReasonCollector<'analyzer, 'ctx> {
         if let Some(last) = sequence.expressions.last() {
           self.visit_immediately_invoked_function(last);
         }
+      }
+      Expression::ConditionalExpression(conditional) if self.extended_top_level_reasons => {
+        self.visit_immediately_invoked_function(&conditional.consequent);
+        self.visit_immediately_invoked_function(&conditional.alternate);
+      }
+      Expression::LogicalExpression(logical) if self.extended_top_level_reasons => {
+        self.visit_immediately_invoked_function(&logical.left);
+        self.visit_immediately_invoked_function(&logical.right);
       }
       _ => {}
     }
@@ -755,7 +801,7 @@ impl<'analyzer, 'ctx> DefinitionTimeOrderReasonCollector<'analyzer, 'ctx> {
   }
 }
 
-impl<'ast> Visit<'ast> for DefinitionTimeOrderReasonCollector<'_, '_> {
+impl<'ast> Visit<'ast> for EagerEvaluationOrderReasonCollector<'_, '_> {
   fn visit_identifier_reference(&mut self, ident: &IdentifierReference<'ast>) {
     let is_global_read = ident.reference_id.get().is_some_and(|reference_id| {
       let reference = self.analyzer.scope.scoping().get_reference(reference_id);
@@ -777,7 +823,12 @@ impl<'ast> Visit<'ast> for DefinitionTimeOrderReasonCollector<'_, '_> {
   fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
     let is_pure_annotated = !self.analyzer.flat_options.ignore_annotations()
       && (call.pure || self.analyzer.is_call_expr_marked_pure(call));
-    self.add_reason_if(StmtOrderSensitiveReasons::PureAnnotation, is_pure_annotated);
+    let is_manual_pure =
+      self.extended_top_level_reasons && self.analyzer.is_expr_manual_pure_functions(&call.callee);
+    self.add_reason_if(
+      StmtOrderSensitiveReasons::PureAnnotation,
+      is_pure_annotated || is_manual_pure,
+    );
 
     walk::walk_call_expression(self, call);
     self.visit_immediately_invoked_function(&call.callee);
@@ -786,10 +837,20 @@ impl<'ast> Visit<'ast> for DefinitionTimeOrderReasonCollector<'_, '_> {
   fn visit_new_expression(&mut self, new_expr: &ast::NewExpression<'ast>) {
     self.add_reason_if(
       StmtOrderSensitiveReasons::PureAnnotation,
-      !self.analyzer.flat_options.ignore_annotations() && new_expr.pure,
+      (!self.analyzer.flat_options.ignore_annotations() && new_expr.pure)
+        || (self.extended_top_level_reasons
+          && self.analyzer.is_expr_manual_pure_functions(&new_expr.callee)),
     );
     walk::walk_new_expression(self, new_expr);
     self.visit_immediately_invoked_function(&new_expr.callee);
+  }
+
+  fn visit_tagged_template_expression(&mut self, tagged: &ast::TaggedTemplateExpression<'ast>) {
+    self.add_reason_if(
+      StmtOrderSensitiveReasons::PureAnnotation,
+      self.extended_top_level_reasons && self.analyzer.is_expr_manual_pure_functions(&tagged.tag),
+    );
+    walk::walk_tagged_template_expression(self, tagged);
   }
 
   // Merely creating a function does not run its parameters or body.
@@ -905,12 +966,12 @@ mod test {
   use itertools::Itertools;
   use oxc::{parser::Parser, span::SourceType};
   use rolldown_common::{
-    AstScopes, InnerOptions, NormalizedBundlerOptions, PropertyReadSideEffects,
-    PropertyWriteSideEffects, StmtEvalFlags,
+    AstScopes, ExperimentalOptions, InnerOptions, NormalizedBundlerOptions,
+    PropertyReadSideEffects, PropertyWriteSideEffects, StmtEvalFlags,
   };
   use rolldown_ecmascript::{EcmaAst, EcmaCompiler};
 
-  use super::StmtEvalAnalyzer;
+  use super::{EagerEvaluationOrderReasonCollector, StmtEvalAnalyzer};
   use rolldown_common::FlatOptions;
 
   fn has_side_effect_for_tree_shaking(code: &str) -> bool {
@@ -1011,6 +1072,78 @@ mod test {
         (facts.tree_shaking_flags(), facts.is_order_sensitive())
       })
       .collect_vec()
+  }
+
+  fn get_stmt_eval_with_top_level_eager_order_reasons(
+    code: &str,
+    options: &Arc<NormalizedBundlerOptions>,
+  ) -> Vec<(StmtEvalFlags, bool)> {
+    let source_type = SourceType::tsx();
+    let ast = EcmaCompiler::parse("<Noop>", code, source_type).unwrap();
+    let semantic = EcmaAst::make_semantic(ast.program());
+    let scoping = semantic.into_scoping();
+    let ast_scopes = AstScopes::new(scoping);
+
+    let flags = FlatOptions::from_shared_options(options);
+    ast
+      .program()
+      .body
+      .iter()
+      .map(|stmt| {
+        let analyzer = StmtEvalAnalyzer::new(&ast_scopes, flags, options, None, None);
+        let mut facts = analyzer.analyze_stmt(stmt);
+        if options.is_strict_execution_order_enabled()
+          && options.experimental.is_on_demand_wrapping_enabled()
+          && !facts.is_order_sensitive()
+        {
+          analyzer.add_top_level_eager_order_reasons(stmt, &mut facts);
+        }
+        (facts.tree_shaking_flags(), facts.is_order_sensitive())
+      })
+      .collect_vec()
+  }
+
+  fn strict_on_demand_options(treeshake: InnerOptions) -> Arc<NormalizedBundlerOptions> {
+    Arc::new(NormalizedBundlerOptions {
+      treeshake: treeshake.into(),
+      experimental: ExperimentalOptions {
+        on_demand_wrapping: Some(true),
+        ..ExperimentalOptions::default()
+      },
+      strict_execution_order: true,
+      ..NormalizedBundlerOptions::default()
+    })
+  }
+
+  fn assert_eager_reason_only(
+    code: &str,
+    options: &Arc<NormalizedBundlerOptions>,
+    expected_flags: StmtEvalFlags,
+  ) {
+    let regular = get_stmt_eval_with_options(code, options);
+    let eager = get_stmt_eval_with_top_level_eager_order_reasons(code, options);
+    assert_eq!(regular, vec![(expected_flags, false)], "regular facts for {code}");
+    assert_eq!(eager, vec![(expected_flags, true)], "eager facts for {code}");
+  }
+
+  fn assert_last_statement_gets_eager_reason_only(
+    code: &str,
+    options: &Arc<NormalizedBundlerOptions>,
+    expected_flags: StmtEvalFlags,
+  ) {
+    let regular = get_stmt_eval_with_options(code, options);
+    let eager = get_stmt_eval_with_top_level_eager_order_reasons(code, options);
+    assert_eq!(
+      regular.iter().map(|(flags, _)| *flags).collect_vec(),
+      eager.iter().map(|(flags, _)| *flags).collect_vec(),
+      "tree-shaking flags for {code}"
+    );
+    assert_eq!(regular.last(), Some(&(expected_flags, false)), "regular facts for {code}");
+    assert_eq!(eager.last(), Some(&(expected_flags, true)), "eager facts for {code}");
+    assert!(
+      eager[..eager.len() - 1].iter().all(|(_, is_order_sensitive)| !is_order_sensitive),
+      "deferred declarations for {code}"
+    );
   }
 
   #[test]
@@ -1748,6 +1881,183 @@ mod test {
     assert!(has_side_effect_for_tree_shaking("let a = [globalCall()]"));
     assert!(has_side_effect_for_tree_shaking("let a = (globalCall(), 1)"));
     assert!(has_side_effect_for_tree_shaking("let a = true ? globalCall() : null"));
+  }
+
+  // Strict on-demand order analysis needs a complete walk of the expressions that execute while a
+  // top-level statement is evaluated. These are all tree-shaking-empty before and after the extra
+  // walk; only their order-sensitive result changes.
+  #[test]
+  fn test_top_level_eager_order_reasons_cover_iife_and_member_wrappers() {
+    let options = strict_on_demand_options(InnerOptions::default());
+    for code in [
+      "const value = (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))();",
+      "const value = (() => { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
+      "const value = ((unused) => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))(0);",
+      "const value = (function () { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
+      "const value = (0, () => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))();",
+      "const value = (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))?.();",
+      "const value = ((...args) => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))();",
+      "const value = (function named() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
+      "const value = (() => { const result = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); return result; })();",
+      "const value = (() => { if (true) return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); return 5; })();",
+      "const value = (() => { try { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } finally {} })();",
+      "const value = (() => { switch (0) { case 0: return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } })();",
+      "const value = (() => class { static value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
+      "const value = (true ? (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)) : (() => 5))();",
+      "const value = (true && (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)))();",
+    ] {
+      assert_eager_reason_only(code, &options, StmtEvalFlags::empty());
+    }
+
+    let property_read_options = strict_on_demand_options(InnerOptions {
+      property_read_side_effects: Some(PropertyReadSideEffects::False),
+      ..InnerOptions::default()
+    });
+    for code in [
+      "const value = [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)][0];",
+      "const value = [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)][0n];",
+      "const value = [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)]?.[0];",
+      "const value = ([5], [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)])[0];",
+      "const value = [true ? (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) : 5][0];",
+      "const value = [...[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)]][0];",
+      "const value = ({ value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) }).value;",
+      "const value = ({ inner: { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } }).inner.value;",
+      "const value = ({ value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) })['value'];",
+      "const value = ({ 5: 5, 9: 9 })[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "const value = ({ value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) })?.value;",
+      "const value = ({ 5: 5, 9: 9 })?.[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "const value = ({ inner: { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } })?.inner?.value;",
+      "const table = { 5: 5, 9: 9 }, value = table[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "const value = (/* @__PURE__ */ make()).value;",
+    ] {
+      assert_eager_reason_only(code, &property_read_options, StmtEvalFlags::empty());
+    }
+  }
+
+  #[test]
+  fn test_top_level_eager_order_reasons_cover_bindings_assignments_and_pure_cjs_rhs() {
+    let property_read_options = strict_on_demand_options(InnerOptions {
+      property_read_side_effects: Some(PropertyReadSideEffects::False),
+      ..InnerOptions::default()
+    });
+    for code in [
+      "const { value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } = {};",
+      "const { [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)]: value } = { 5: 5 };",
+      "const { inner: { value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } = {} } = {};",
+      "const { inner: { [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)]: value } } = { inner: { 5: 5 } };",
+    ] {
+      assert_eager_reason_only(code, &property_read_options, StmtEvalFlags::empty());
+    }
+
+    let property_write_options = strict_on_demand_options(InnerOptions {
+      property_write_side_effects: Some(PropertyWriteSideEffects::False),
+      ..InnerOptions::default()
+    });
+    assert_eager_reason_only(
+      "const value = (({}).value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5));",
+      &property_write_options,
+      StmtEvalFlags::empty(),
+    );
+
+    let pure_cjs_options = strict_on_demand_options(InnerOptions {
+      unknown_global_side_effects: Some(false),
+      property_write_side_effects: Some(PropertyWriteSideEffects::False),
+      ..InnerOptions::default()
+    });
+    assert_eager_reason_only(
+      "exports.value = [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)][0];",
+      &pure_cjs_options,
+      StmtEvalFlags::PureCjs,
+    );
+  }
+
+  #[test]
+  fn test_top_level_eager_order_reasons_cover_manual_pure_call_new_and_tagged_template() {
+    let make_options = strict_on_demand_options(InnerOptions {
+      manual_pure_functions: Some(["make".to_string()].into_iter().collect()),
+      ..InnerOptions::default()
+    });
+    for code in [
+      "function make() { return { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) }; } const value = make().value;",
+      "function make() { return { 5: 5 }; } const value = make()[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "function make() { return { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) }; } const value = make()['value'];",
+      "function make() { return { 0: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) }; } const value = make()[0];",
+      "function make() { return { inner: { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } }; } const value = make().inner.value;",
+      "function make() { return { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) }; } const value = make()?.value;",
+      "function make() { return { 5: 5 }; } const value = make()?.[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "function make() { return { read() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } }; } const value = make().read();",
+      "function make() { return class { value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); }; } const value = new (make())();",
+    ] {
+      assert_last_statement_gets_eager_reason_only(code, &make_options, StmtEvalFlags::empty());
+    }
+    assert_eager_reason_only("const value = make`value`;", &make_options, StmtEvalFlags::empty());
+
+    let box_options = strict_on_demand_options(InnerOptions {
+      manual_pure_functions: Some(["Box".to_string()].into_iter().collect()),
+      ..InnerOptions::default()
+    });
+    for code in [
+      "function Box() { this.value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } const value = new Box();",
+      "class Box { value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } const value = new Box();",
+      "class Box { constructor(value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)) { this.value = value; } } const value = new Box();",
+    ] {
+      assert_last_statement_gets_eager_reason_only(code, &box_options, StmtEvalFlags::empty());
+    }
+  }
+
+  #[test]
+  fn test_extended_top_level_reasons_do_not_leak_to_default_or_wrap_all() {
+    let conditional_iife = "class C { static value = (true ? (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)) : (() => 5))(); }";
+    let manual_pure_tag = "function tag() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } class C { static value = tag``; }";
+    let manual_pure_treeshake = || InnerOptions {
+      manual_pure_functions: Some(["tag".to_string()].into_iter().collect()),
+      ..InnerOptions::default()
+    };
+
+    let default_options = Arc::new(NormalizedBundlerOptions {
+      treeshake: manual_pure_treeshake().into(),
+      ..NormalizedBundlerOptions::default()
+    });
+    let wrap_all_options = Arc::new(NormalizedBundlerOptions {
+      treeshake: manual_pure_treeshake().into(),
+      strict_execution_order: true,
+      ..NormalizedBundlerOptions::default()
+    });
+    for options in [&default_options, &wrap_all_options] {
+      assert_eq!(
+        get_stmt_eval_with_top_level_eager_order_reasons(conditional_iife, options),
+        vec![(StmtEvalFlags::empty(), false)]
+      );
+      assert_eq!(
+        get_stmt_eval_with_top_level_eager_order_reasons(manual_pure_tag, options),
+        vec![(StmtEvalFlags::empty(), false), (StmtEvalFlags::empty(), false)]
+      );
+    }
+
+    let strict_on_demand = strict_on_demand_options(manual_pure_treeshake());
+    assert_eager_reason_only(conditional_iife, &strict_on_demand, StmtEvalFlags::empty());
+    assert_last_statement_gets_eager_reason_only(
+      manual_pure_tag,
+      &strict_on_demand,
+      StmtEvalFlags::empty(),
+    );
+  }
+
+  #[test]
+  fn test_top_level_eager_order_reason_walk_keeps_deferred_boundaries() {
+    let options = strict_on_demand_options(InnerOptions::default());
+    for code in [
+      "const deferred = () => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5);",
+      "function deferred() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); }",
+      "class Deferred { value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); }",
+      "class Deferred { method() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } }",
+    ] {
+      assert_eq!(
+        get_stmt_eval_with_top_level_eager_order_reasons(code, &options),
+        vec![(StmtEvalFlags::empty(), false)],
+        "{code}"
+      );
+    }
   }
 
   #[test]
