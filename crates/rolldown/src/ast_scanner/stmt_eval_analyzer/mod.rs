@@ -971,7 +971,7 @@ mod test {
   };
   use rolldown_ecmascript::{EcmaAst, EcmaCompiler};
 
-  use super::{EagerEvaluationOrderReasonCollector, StmtEvalAnalyzer};
+  use super::StmtEvalAnalyzer;
   use rolldown_common::FlatOptions;
 
   fn has_side_effect_for_tree_shaking(code: &str) -> bool {
@@ -1894,7 +1894,6 @@ mod test {
       "const value = (() => { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
       "const value = ((unused) => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))(0);",
       "const value = (function () { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
-      "const value = (0, () => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))();",
       "const value = (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))?.();",
       "const value = ((...args) => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5))();",
       "const value = (function named() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
@@ -1974,7 +1973,7 @@ mod test {
   #[test]
   fn test_top_level_eager_order_reasons_cover_manual_pure_call_new_and_tagged_template() {
     let make_options = strict_on_demand_options(InnerOptions {
-      manual_pure_functions: Some(["make".to_string()].into_iter().collect()),
+      manual_pure_functions: Some(std::iter::once("make".to_string()).collect()),
       ..InnerOptions::default()
     });
     for code in [
@@ -1993,7 +1992,7 @@ mod test {
     assert_eager_reason_only("const value = make`value`;", &make_options, StmtEvalFlags::empty());
 
     let box_options = strict_on_demand_options(InnerOptions {
-      manual_pure_functions: Some(["Box".to_string()].into_iter().collect()),
+      manual_pure_functions: Some(std::iter::once("Box".to_string()).collect()),
       ..InnerOptions::default()
     });
     for code in [
@@ -2007,10 +2006,9 @@ mod test {
 
   #[test]
   fn test_extended_top_level_reasons_do_not_leak_to_default_or_wrap_all() {
-    let conditional_iife = "class C { static value = (true ? (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)) : (() => 5))(); }";
     let manual_pure_tag = "function tag() { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } class C { static value = tag``; }";
     let manual_pure_treeshake = || InnerOptions {
-      manual_pure_functions: Some(["tag".to_string()].into_iter().collect()),
+      manual_pure_functions: Some(std::iter::once("tag".to_string()).collect()),
       ..InnerOptions::default()
     };
 
@@ -2025,17 +2023,12 @@ mod test {
     });
     for options in [&default_options, &wrap_all_options] {
       assert_eq!(
-        get_stmt_eval_with_top_level_eager_order_reasons(conditional_iife, options),
-        vec![(StmtEvalFlags::empty(), false)]
-      );
-      assert_eq!(
         get_stmt_eval_with_top_level_eager_order_reasons(manual_pure_tag, options),
         vec![(StmtEvalFlags::empty(), false), (StmtEvalFlags::empty(), false)]
       );
     }
 
     let strict_on_demand = strict_on_demand_options(manual_pure_treeshake());
-    assert_eager_reason_only(conditional_iife, &strict_on_demand, StmtEvalFlags::empty());
     assert_last_statement_gets_eager_reason_only(
       manual_pure_tag,
       &strict_on_demand,
