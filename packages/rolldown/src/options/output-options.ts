@@ -1,4 +1,8 @@
-import type { MinifyOptions as BindingMinifyOptions, PreRenderedChunk } from '../binding.cjs';
+import type {
+  ManglePropertiesOptions as BindingManglePropertiesOptions,
+  MinifyOptions as BindingMinifyOptions,
+  PreRenderedChunk,
+} from '../binding.cjs';
 import type { RolldownOutputPluginOption } from '../plugin';
 import type { SourcemapIgnoreListOption, SourcemapPathTransformOption } from '../types/misc';
 import type { ModuleInfo } from '../types/module-info';
@@ -100,7 +104,25 @@ export type CodeSplittingNameFunction = (
 /** @inline @category Code Splitting */
 export type CodeSplittingTestFunction = (id: string) => boolean | undefined | void;
 
-export type MinifyOptions = Omit<BindingMinifyOptions, 'module' | 'sourcemap'>;
+export interface ManglePropertiesOptions extends Omit<BindingManglePropertiesOptions, 'cache'> {
+  /**
+   * Stable mappings from original names to output names. `false` reserves an original name.
+   * Rolldown generates mappings independently for each output chunk and does not expose newly
+   * generated mappings. Provide entries here when a property is shared across chunks or when a
+   * mapping must remain stable across builds with different output graphs.
+   */
+  cache?: Record<string, string | false>;
+}
+
+export type MinifyOptions = Omit<BindingMinifyOptions, 'module' | 'sourcemap' | 'mangleProps'> & {
+  /**
+   * Mangle matching property names independently in each generated chunk.
+   *
+   * Properties referenced across output chunks require an explicit `cache` mapping. Rolldown
+   * does not currently coordinate generated property mappings across chunks.
+   */
+  mangleProps?: ManglePropertiesOptions;
+};
 
 export interface CommentsOptions {
   /**
