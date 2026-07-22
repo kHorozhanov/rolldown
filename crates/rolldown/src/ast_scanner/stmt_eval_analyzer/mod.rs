@@ -1902,10 +1902,20 @@ mod test {
       "const value = (() => { try { return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } finally {} })();",
       "const value = (() => { switch (0) { case 0: return (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); } })();",
       "const value = (() => class { static value = (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5); })();",
-      "const value = (true && (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)))();",
     ] {
       assert_eager_reason_only(code, &options, StmtEvalFlags::empty());
     }
+
+    let logical_callee =
+      "const value = (true && (() => (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)))();";
+    assert_eq!(
+      get_stmt_eval_with_options(logical_callee, &options),
+      vec![(StmtEvalFlags::UnknownSideEffect, true)]
+    );
+    assert_eq!(
+      get_stmt_eval_with_top_level_eager_order_reasons(logical_callee, &options),
+      vec![(StmtEvalFlags::UnknownSideEffect, true)]
+    );
 
     let property_read_options = strict_on_demand_options(InnerOptions {
       property_read_side_effects: Some(PropertyReadSideEffects::False),
@@ -1926,6 +1936,7 @@ mod test {
       "const value = ({ 5: 5, 9: 9 })?.[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
       "const value = ({ inner: { value: (/* @__PURE__ */ globalThis.__orderRead?.() ?? 5) } })?.inner?.value;",
       "const table = { 5: 5, 9: 9 }, value = table[(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)];",
+      "const value = ({ [(/* @__PURE__ */ globalThis.__orderRead?.() ?? 5)]: 9 })[9] ?? 5;",
       "const value = (/* @__PURE__ */ make()).value;",
     ] {
       assert_eager_reason_only(code, &property_read_options, StmtEvalFlags::empty());
